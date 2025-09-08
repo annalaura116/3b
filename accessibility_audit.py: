@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""
+Auditoria simples de acessibilidade em sites.
+
+Uso:
+    python accessibility_audit.py https://seusite.com
+
+Saída:
+    Cria um arquivo report_<hostname>.md com os resultados.
+"""
+
+import sys
+import re
+from urllib.parse import urlparse, urljoin
+import requests
+from bs4 import BeautifulSoup
+
+GENERIC_LINK_TEXTS = [
+    "clique aqui", "saiba mais", "read more", "more", "here", "aqui",
+    "link", "ver mais", "click here"
+]
+
+def fetch(url, timeout=12):
+    headers = {"User-Agent": "AccessibilityAudit/1.0"}
+    r = requests.get(url, headers=headers, timeout=timeout)
+    r.raise_for_status()
+    return r.text, r.url
+
+def safe_hostname(url):
+    p = urlparse(url)
+    return p.netloc.replace(":", "_") if p.netloc else "site"
+
+def analyze(html, base_url):
+    soup = BeautifulSoup(html, "html.parser")
+    report = {}
+
+    # Atributos básicos
+    html_tag = soup.find("html")
+    report["lang"] = html_tag.attrs.get("lang") if html_tag else None
+    title_tag = soup.find("title")
+    report["title"] = title_tag.get_text().strip() if title_tag else None
+    report["meta_viewport"] = bool(soup.find("meta", attrs={"name": "viewport"}))
+
+    # Headings
+    headings = {}
+    for i in range(1, 7):
+        tags = soup.find_all(f"h{i}")
+        headings[f"h{i}"] = [t.get_text().strip() for t in tags]
+    report["headings"] = headings
+
+    # Imagens
+    images = []
+    for img in soup.find_all("img"):
+        src = img.attrs.get("src", "")
+        abs_src = urljoin(base_url, src)
+        alt = img.attrs.get("alt")
+        images.append({"src": abs_src, "alt": alt})
+    report["images"] = images
+    report["imgs_missing_alt"] = [i for i in images if not i["alt"]]
+
+    # Links
+    links = []
+    for a in soup.find_all("a"):
+        href = a.attrs.get("href", "").strip()
+        text = " ".join(a.get_text().split())
+        links.append({"href": urljoin(base_url, href), "text": text})
+    report["links"] = links
+    report["generic_links"] = [l for l in links if l["text"].lower() in GENERIC_LINK_TEXTS]
+
+    # Skip-link
+    report["skip_link"] = next(
+        (
+            {"href": a.get("href"), "text": a.get_text().strip()}
+            for a in soup.find_all("a")
+            if (a.get("href", "").startswith("#") and "skip" in a.get_text().lower())
+        ),
+        None,
+    )
+
+    return report
+
+def render_markdown(report, url):
+    hostname = safe_hostname(url)
+    md = []
+    md.append(f"# Relatório de Acessibilidade — {hostname}\n")
+    md.append(f"- URL auditada: {url}\n")
+
+    md.append("## Sumário\n")
+    if not report.get("lang"):
+        md.append("- ❌ Falta atributo `lang` no `<html>`\n")
+    if not report.get("title"):
+        md.append("- ❌ Falta a tag `<title>`\n")
+    if not report.get("meta_viewport"):
+        md.append("- ❌ Falta `<meta name=\"viewport\">`\n")
+    if report["imgs_missing_alt"]:
+        md.append(f"- ❌ {len(report['imgs_missing_alt'])} imagens sem `alt`\n")
+    if report["generic_links"]:
+        md.append(f"- ❌ {len(report['generic_links'])} links genéricos (ex.: clique aqui)\n")
+    if not report["skip_link"]:
+        md.append("- ❌ Nenhum skip-link encontrado\n")
+    md.append("\n")
+
+    md.append("## Headings\n")
+    for h, items in report["headings"].items():
+        md.append(f"- {h}: {len(items)}\n")
+    md.append("\n")
+
+    md.append("## Imagens\n")
+    md.append(f"Total: {len(report['images'])}\n")
+    md.append(f"Sem alt: {len(report['imgs_missing_alt'])}\n")
+    for i in report["imgs_missing_alt"][:5]:
+        md.append(f"- {i['src']} (alt ausente)\n")
+    md.append("\n")
+
+    md.append("## Links\n")
+    md.append(f"Total: {len(report['links'])}\n")
+    md.append(f"Genéricos: {len(report['generic_links'])}\n")
+    for l in report["generic_links"][:5]:
+        md.append(f"- {l['text']} → {l['href']}\n")
+    md.append("\n")
+
+    md.append("## Skip link\n")
+    if report["skip_link"]:
+        md.append(f"Encontrado: {report['skip_link']}\n")
+    else:
+        md.append("Nenhum skip-link detectado\n")
+
+    return "\n".join(md)
+
+def main():
+    if len(sys.argv) != 2:
+        print("Uso: python accessibility_audit.py <url>")
+        sys.exit(1)
+
+    url = sys.argv[1]
+    try:
+        html, final_url = fetch(url)
+        report = analyze(html, final_url)
+        md = render_markdown(report, final_url)
+        filename = f"report_{safe_hostname(final_url)}.md"
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(md)
+        print(f"✅ Relatório gerado: {filename}")
+    except Exception as e:
+        print(f"Erro: {e}")
+
+if __name__ == "__main__":
+    main()
